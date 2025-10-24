@@ -1,0 +1,578 @@
+#include <SPI.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SH110X.h>
+#include <Encoder.h>
+#include <avr/pgmspace.h>
+
+// === CONFIGURACIÓN DE PANTALLA OLED ===
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET    -1
+Adafruit_SH1106G display = Adafruit_SH1106G(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+// === CONFIGURACIÓN DEL ENCODER ROTATORIO ===
+// Usa pines con interrupción si es posible (CLK2 y DT3 en la mayoría de los Arduinos)
+Encoder menuEncoder(3, 2);
+const int ENCODER_BUTTON_PIN = 4; // Pin para el pulsador del encoder (SW)
+
+// === PINES DE SALIDA (J1 - Conector Hembra) ===
+const int OUT1 = 8; // Para Pin 2 (XLR), T (TRS/TS)
+const int OUT2 = 7; // Para Pin 3 (XLR), R (TRS)
+const int OUT3 = 6; // Para Pin 1 (XLR), S (TRS/TS)
+int outputs[] = {OUT1, OUT2, OUT3};
+
+// === PINES DE ENTRADA (J2 - Conector Macho) ===
+const int IN1 = 9;  // Para Pin 2 (XLR), T (TRS/TS)
+const int IN2 = 10; // Para Pin 3 (XLR), R (TRS)
+const int IN3 = 11; // Para Pin 1 (XLR), S (TRS/TS)
+int inputs[] = {IN1, IN2, IN3};
+
+// === PINES DE CONTROL ===
+const int MODE_BUTTON = A0; // Push button para cambiar entre NORMAL/WIGGLE
+
+// === MATRICES DE RESULTADOS ESPERADOS (0=Continuidad, 1=Abierto) ===
+const int BALANCED[3][3] PROGMEM = { {0, 1, 1}, {1, 0, 1}, {1, 1, 0} };
+
+// === STRINGS EN PROGMEM PARA AHORRAR RAM ===
+const char STR_CABLE_TEST[] PROGMEM = "CABLE TEST";
+const char STR_NANO[] PROGMEM = "@NANO";
+const char STR_VERSION[] PROGMEM = "@Nano - Ver 9.0";
+const char STR_TESTING[] PROGMEM = " TESTING ";
+const char STR_WIGGLE[] PROGMEM = "WIGGLE";
+const char STR_QUEDA[] PROGMEM = "Queda ";
+const char STR_SEG[] PROGMEM = "seg";
+const char STR_PASS[] PROGMEM = "PASS";
+const char STR_FAIL[] PROGMEM = "FAIL";
+const char STR_XLR[] PROGMEM = "XLR";
+const char STR_TRS[] PROGMEM = "TRS";
+const char STR_TS[] PROGMEM = "TS";
+const char STR_BALANCED[] PROGMEM = "Balanced";
+const char STR_UNBALANCED[] PROGMEM = "Unbalanced";
+const char STR_AUTO[] PROGMEM = "AUTO";
+const char STR_TEST[] PROGMEM = "TEST";
+const char STR_MOD_WIGGLE[] PROGMEM = "Modo Test -> WIGGLE";
+const char STR_MOD_NORMAL[] PROGMEM = "Modo Test -> NORMAL";
+
+// === VARIABLES GLOBALES ===
+const long WIGGLE_INTERVAL = 10000; // 10 segundos
+bool wiggleMode = false; // false = NORMAL (por defecto), true = WIGGLE
+int cableTypeIndex = 0; // 0:XLR, 1:TRS, 2:TS, 3:AUTO TEST
+const int NUM_CABLE_TYPES = 4; // Solo 4 tipos ahora
+long oldEncoderPosition = -999;
+int pass = 1;
+
+// Variables para el debounce del botón de modo
+unsigned long lastModeButtonPress = 0;
+const unsigned long DEBOUNCE_DELAY = 200; // 200ms de debounce
+bool lastModeButtonState = HIGH;
+bool modeButtonState = HIGH;
+
+// Array global para resultados (evita crear/destruir en cada iteración)
+int testResults[3][3];
+
+// Para poder controlar por serial memoria RAM libre
+extern unsigned int __heap_start, *__brkval; 
+int freeMemory() {
+  int v;
+  return (int) &v - (__brkval == 0 ? (int) &__heap_start : (int) __brkval);
+}
+
+// Función helper para imprimir strings desde PROGMEM
+void printProgmem(const char* str) {
+  char buffer[20];
+  strcpy_P(buffer, str);
+  display.print(buffer);
+}
+
+void printlnProgmem(const char* str) {
+  char buffer[20];
+  strcpy_P(buffer, str);
+  display.println(buffer);
+}
+
+// ===== FUNCIÓN DE PRESENTACIÓN ANIMADA (OPTIMIZADA Y ACORTADA, CON FADE-IN) =====
+void showAnimatedSplash() {
+  float phase = 0.0;
+  float amplitude = 16.0;
+  float frequency = 4.0;
+
+  display.setContrast(0);  // Iniciar con contraste mínimo para fade-in
+
+  // Bucle de la animación (reducido a 90 iteraciones para acortar)
+  for (int i = 0; i < 90; i++) {
+    display.clearDisplay();
+    
+    // Dibuja la onda sinusoidal
+    for (int x = 0; x < SCREEN_WIDTH; x++) {
+      float y = (SCREEN_HEIGHT / 2) + amplitude * sin(2 * PI * frequency * ((float)x / SCREEN_WIDTH) + phase);
+      display.drawPixel(x, (int)y, SH110X_WHITE);
+    }
+    
+    // El texto aparece sobre la onda durante la animación (umbrales bajados para aparición más rápida)
+    display.setTextColor(SH110X_WHITE);
+    if (i > 30) {
+      display.setTextSize(2);
+      display.setCursor(2, 2);
+      printlnProgmem(STR_CABLE_TEST);
+    }
+    if (i > 50) {
+      display.setTextSize(2);
+      display.setCursor(34, 25);
+      printlnProgmem(STR_NANO);
+    }
+    if (i > 70) {
+      display.setTextSize(1);
+      display.setCursor(18, 50);
+      printlnProgmem(STR_VERSION);
+    }
+
+    // Aumentar gradualmente el contraste para efecto fade-in
+    uint8_t contrast = map(i, 0, 89, 0, 255);
+    display.setContrast(contrast);
+
+    display.display();
+    phase += 0.40;  // Aumentado para onda más dinámica
+    delay(5);  // Reducido para fluidez y menor duración
+  }
+
+  // Pantalla final estática (con contraste completo)
+  display.setContrast(255);  // Asegurar contraste máximo al final
+  display.clearDisplay();
+  display.setTextColor(SH110X_WHITE);
+  display.setTextSize(2);
+  display.setCursor(2, 2);
+  printlnProgmem(STR_CABLE_TEST);
+  
+  display.setTextSize(2);
+  display.setCursor(34, 25);
+  printlnProgmem(STR_NANO);
+  
+  display.setTextSize(1);
+  display.setCursor(18, 50);
+  printlnProgmem(STR_VERSION);
+  
+  display.display();
+  delay(500);  // Reducido para no alargar
+}
+
+// ===== FUNCIÓN PARA MANEJAR EL BOTÓN DE MODO =====
+void handleModeButton() {
+  modeButtonState = digitalRead(MODE_BUTTON);
+  
+  // Detectar flanco descendente (cuando se presiona el botón)
+  if (modeButtonState == LOW && lastModeButtonState == HIGH) {
+    unsigned long currentTime = millis();
+    
+    // Verificar debounce
+    if (currentTime - lastModeButtonPress > DEBOUNCE_DELAY) {
+      wiggleMode = !wiggleMode; // Alternar el modo
+      updateMenuDisplay(); // Actualizar la pantalla
+      lastModeButtonPress = currentTime;
+      
+      // Feedback por serial
+      Serial.print(F("Modo cambiado a: "));
+      Serial.println(wiggleMode ? F("WIGGLE") : F("NORMAL"));
+    }
+  }
+  
+  lastModeButtonState = modeButtonState;
+}
+
+//====================================================================================
+// ===== SETUP =====
+//====================================================================================
+void setup() {
+  Serial.begin(9600);
+  Serial.println(F("Iniciando Cable Tester Light..."));
+  Wire.begin();
+  
+  // Muestra por serial la cantidad de RAM disponible después de Inicializar
+  Serial.print(F("RAM libre inicial: "));
+  Serial.println(freeMemory());
+
+  if (!display.begin(0x3C, true)) {
+    Serial.println(F("Fallo al iniciar SH1106G"));
+    for (;;);
+  }
+  
+  display.clearDisplay();
+  display.display();
+  
+  // Mostrar presentación animada
+  showAnimatedSplash();
+  
+  // Configurar pines de ENTRADA de testeo
+  for (int pin : inputs) {
+    pinMode(pin, INPUT_PULLUP);
+  }
+  
+  // Configurar pines de SALIDA de testeo
+  for (int pin : outputs) {
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, HIGH);
+  }
+  
+  // Configurar pin del botón de modo
+  pinMode(MODE_BUTTON, INPUT_PULLUP);
+  
+  // Configurar pin del botón del encoder
+  pinMode(ENCODER_BUTTON_PIN, INPUT_PULLUP);
+  
+  // Inicializar modo por defecto (NORMAL)
+  wiggleMode = false;
+  
+  Serial.print(F("RAM libre después de setup: "));
+  Serial.println(freeMemory());
+  
+  updateMenuDisplay(); // Mostrar pantalla inicial
+}
+
+//====================================================================================
+//   LOOP PRINCIPAL
+//====================================================================================
+void loop() {
+  // Manejar el botón de cambio de modo
+  handleModeButton();
+  
+  // Leer Encoder para selección de menú
+  long newEncoderPosition = menuEncoder.read() / 2;
+
+  if (newEncoderPosition != oldEncoderPosition) {
+    oldEncoderPosition = newEncoderPosition;
+    
+    // Lógica para que el menú sea cíclico
+    cableTypeIndex = newEncoderPosition % NUM_CABLE_TYPES;
+    if (cableTypeIndex < 0) {
+      cableTypeIndex += NUM_CABLE_TYPES;
+    }
+    updateMenuDisplay();
+  }
+  
+  // Leer Pulsador del Encoder para iniciar el test
+  if (!digitalRead(ENCODER_BUTTON_PIN)) {
+    delay(50);
+    if(!digitalRead(ENCODER_BUTTON_PIN)){
+      if (cableTypeIndex == 3) { // Opción Autotest
+        performSelfTest();
+      } else {
+        startTest();
+      }
+      updateMenuDisplay();
+      while(!digitalRead(ENCODER_BUTTON_PIN)); // Esperar a que se suelte el botón
+    }
+  }
+}
+
+// ===== FUNCIONES DE TESTEO =====
+void startTest() {
+  if (wiggleMode) {
+    testWiggle();
+  } else {
+    testNormal();
+  }
+}
+
+void testNormal() {
+  performConnectivityTest(testResults);
+  checkResults(testResults, true);
+}
+
+void testWiggle() {
+  unsigned long startMillis = millis();
+  pass = 1;
+  int lastSecond = -1;
+
+  // Mostrar pantalla inicial UNA SOLA VEZ
+  display.clearDisplay();
+  display.setTextColor(SH110X_BLACK, SH110X_WHITE);
+  display.setCursor(6, 0);
+  display.setTextSize(2);
+  printlnProgmem(STR_TESTING);
+  display.setTextColor(SH110X_WHITE);
+  display.setCursor(10, 19);
+  display.setTextSize(3);
+  printlnProgmem(STR_WIGGLE);
+  display.display();
+  
+  Serial.print(F("RAM WIGGLE libre: "));
+  Serial.println(freeMemory());
+
+  while (millis() - startMillis < WIGGLE_INTERVAL && pass == 1) {
+    performConnectivityTest(testResults);
+    pass = checkResults(testResults, false);
+
+    // Cuenta atrás optimizada
+    unsigned long elapsed = millis() - startMillis;
+    int secondsRemaining = (WIGGLE_INTERVAL - elapsed) / 1000;
+
+    if (secondsRemaining != lastSecond) {
+      lastSecond = secondsRemaining;
+
+      // Solo borrar y redibujar el área del contador
+      display.fillRect(0, 45, SCREEN_WIDTH, 16, SH110X_BLACK); 
+      display.setCursor(0, 45);
+      display.setTextSize(2);
+      printProgmem(STR_QUEDA);
+      display.print(secondsRemaining);
+      printProgmem(STR_SEG);
+      display.display();
+      
+      Serial.print(F("RAM Cuenta libre: "));
+      Serial.println(freeMemory());
+    }
+    
+    delay(50);
+  }
+  
+  checkResults(testResults, true);
+}
+
+void performConnectivityTest(int results[3][3]) {
+  for (int i = 0; i < 3; i++) {
+    if (cableTypeIndex == 2 && i == 1) { // Skip driving R for TS, force open
+      for (int j = 0; j < 3; j++) {
+        results[i][j] = 1;
+      }
+      continue;
+    }
+
+    bool drive_r_also = (cableTypeIndex == 2 && i == 2);
+    if (drive_r_also) {
+      digitalWrite(outputs[1], LOW);
+    }
+
+    digitalWrite(outputs[i], LOW);
+    delay(5);
+    for (int j = 0; j < 3; j++) {
+      results[i][j] = digitalRead(inputs[j]);
+    }
+    digitalWrite(outputs[i], HIGH);
+
+    if (drive_r_also) {
+      digitalWrite(outputs[1], HIGH);
+    }
+  }
+}
+
+// ===== FUNCIONES DE RESULTADOS =====
+int checkResults(int pResults[3][3], bool print) {
+  pass = 1;
+  const int (*expectedResults)[3] = BALANCED;
+
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) {
+      if (cableTypeIndex == 2 && (i == 1 || j == 1)) {
+        continue; // Ignore R-related cells for pass/fail in TS
+      }
+      if (pResults[i][j] != pgm_read_word(&expectedResults[i][j])) {
+        pass = 0;
+        break;
+      }
+    }
+    if (pass == 0) break;
+  }
+
+  if (print) {
+    display.clearDisplay();
+    display.setTextSize(3);
+    display.setCursor(28, 21);
+    if (pass) {
+      printlnProgmem(STR_PASS);
+    } else {
+      printlnProgmem(STR_FAIL);
+    }
+    display.display();
+    delay(2000);
+    showDetailedResults(pResults);
+  }
+  return pass;
+}
+
+void showDetailedResults(int pResults[3][3]) {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(40, 0); // Centrado para 3 columnas
+
+  const char* col_headers = "";
+  const char* row_labels[] = {"", "", ""};
+
+  switch (cableTypeIndex) {
+    case 0: // XLR
+      col_headers = "2   3   1";
+      row_labels[0] = "2:"; row_labels[1] = "3:"; row_labels[2] = "1:";
+      break;
+    case 1: // TRS
+    case 2: // TS (keep 3 columns)
+      col_headers = "T   R   S";
+      row_labels[0] = "T:"; row_labels[1] = "R:"; row_labels[2] = "S:";
+      break;
+  }
+  
+  display.print(col_headers);
+
+  const int (*expected)[3] = BALANCED;
+
+  // Analizar qué pines están en corto (for ? logic)
+  bool pinShorted[3] = {false, false, false};
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) {
+      bool isShort = (pResults[i][j] == 0 && pgm_read_word(&expected[i][j]) == 1);
+      if (isShort) {
+        pinShorted[i] = true;
+        pinShorted[j] = true;
+      }
+    }
+  }
+
+  // Dibujar los resultados
+  for (int i = 0; i < 3; i++) {
+    display.setCursor(20, 16 + (i * 16));  // Espaciado vertical aumentado a 16
+    display.print(row_labels[i]);
+    for (int j = 0; j < 3; j++) {
+      display.setCursor(40 + (j * 30), 16 + (i * 16));  // Ajustado para el nuevo espaciado
+      if (cableTypeIndex == 2 && (i == 1 || j == 1)) {
+        display.print(F(".")); // Force . for R row/col in TS to avoid confusion
+      } else {
+        int expected_val = pgm_read_word(&expected[i][j]);
+        int actual_val = pResults[i][j];
+
+        if (actual_val == expected_val) {
+          if (actual_val == 0) { // Conexión OK esperada
+            if (pinShorted[i] || pinShorted[j]) {
+              display.print(F("?")); // Es un OK, pero el pin está comprometido
+            } else {
+              display.print(F("OK")); // Un OK limpio
+            }
+          } else {
+            display.print(F(".")); // Conexión abierta esperada
+          }
+        } else {
+          if (actual_val == 0) {
+            display.print(F("X")); // Cortocircuito
+          } else {
+            display.print(F("O")); // Circuito abierto
+          }
+        }
+      }
+    }
+  }
+
+  display.display();
+  delay(500);
+  while (digitalRead(ENCODER_BUTTON_PIN)) {} // Espera a que el botón se presione
+  while (!digitalRead(ENCODER_BUTTON_PIN)) {} // Espera a que el botón se suelte
+}
+
+// ===== FUNCIÓN AUTOTEST =====
+void performSelfTest() {
+  display.clearDisplay();
+  display.setTextSize(2);
+  display.setCursor(10, 16);
+  display.println(F("Auto-Test"));
+  display.setTextSize(1);
+  
+  bool allOK = true;
+  
+  // Test de salidas
+  display.setCursor(0, 32);
+  display.print(F("Outputs: "));
+  for (int i = 0; i < 3; i++) {
+    pinMode(outputs[i], OUTPUT);
+    digitalWrite(outputs[i], LOW);
+    delay(50);
+    int val = digitalRead(outputs[i]);
+    digitalWrite(outputs[i], HIGH);
+    if (val != LOW) {
+      allOK = false;
+      display.print(F("FAIL"));
+      break;
+    }
+  }
+  if (allOK) display.print(F("OK"));
+  
+  // Test de entradas
+  display.setCursor(0, 42);
+  display.print(F("Inputs: "));
+  for (int i = 0; i < 3; i++) {
+    pinMode(inputs[i], INPUT_PULLUP);
+    delay(50);
+    if (digitalRead(inputs[i]) != HIGH) {
+      allOK = false;
+      display.print(F("FAIL"));
+      break;
+    }
+  }
+  if (allOK) display.print(F("OK"));
+  
+  // Test de controles
+  display.setCursor(0, 51);
+  display.print(F("Controls: "));
+  if (digitalRead(ENCODER_BUTTON_PIN) != HIGH || digitalRead(MODE_BUTTON) != HIGH) {
+    allOK = false;
+    display.print(F("FAIL"));
+  } else {
+    display.print(F("OK"));
+  }
+  
+  // Resultado final
+  display.setTextSize(2);
+  display.setCursor(40, 0);
+  display.println(allOK ? F("PASS") : F("FAIL"));
+  display.display();
+  
+  while (digitalRead(ENCODER_BUTTON_PIN));
+  while (!digitalRead(ENCODER_BUTTON_PIN));
+}
+
+// ===== FUNCIÓN DE MENÚ =====
+void updateMenuDisplay() {
+  display.clearDisplay();
+  display.setTextSize(3);
+  
+  switch (cableTypeIndex) {
+    case 0: // XLR
+      display.setTextSize(4);
+      display.setCursor(30, 16);
+      printlnProgmem(STR_XLR);
+      display.setTextSize(2);
+      display.setCursor(18, 47);
+      printlnProgmem(STR_BALANCED);
+      break;
+    case 1: // TRS
+      display.setTextSize(4);
+      display.setCursor(30, 16);
+      printlnProgmem(STR_TRS);
+      display.setTextSize(2);
+      display.setCursor(18, 47);
+      printlnProgmem(STR_BALANCED);
+      break;
+    case 2: // TS
+      display.setTextSize(4);
+      display.setCursor(40, 16);
+      printlnProgmem(STR_TS);
+      display.setTextSize(2);
+      display.setCursor(5, 47);
+      printlnProgmem(STR_UNBALANCED);
+      break;
+    case 3: // AUTOTEST
+      display.setTextSize(3);
+      display.setCursor(26, 17);
+      printlnProgmem(STR_AUTO);
+      display.setCursor(38, 47);
+      display.setTextSize(2);
+      printlnProgmem(STR_TEST);
+      break;
+  }
+  
+  // Indicador de modo WIGGLE/NORMAL en la parte superior
+  display.setTextSize(1);
+  display.setCursor(1, 1);
+  if (wiggleMode) {
+    printProgmem(STR_MOD_WIGGLE);
+  } else {
+    printProgmem(STR_MOD_NORMAL);
+  }
+
+  display.display();  
+}
